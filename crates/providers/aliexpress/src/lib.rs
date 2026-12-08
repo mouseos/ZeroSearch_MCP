@@ -537,51 +537,90 @@ impl AliExpressClient {
         // instead of cascading into more requests.
         let mut route_errors: Vec<String> = Vec::new();
 
-        // Route 1: Android PDP batch
-        match self
-            .call_android_pdp_batch(&product_id, locale, currency, ship_to, &source_url)
-            .await
-        {
-            Ok(call) => {
-                if is_blocking_category(&call.category) {
-                    return blocked_json(&product_id, "direct_mtop_android_pdp_batch", &call);
-                }
-                if call.category != "success" {
-                    route_errors.push(format!(
-                        "direct_mtop_android_pdp_batch: protocol[{}]",
-                        call.category
-                    ));
-                } else {
-                    let data = call.response.get("data").and_then(|d| d.as_object());
-                    let entry = data
-                        .and_then(|d| d.get(&product_id))
-                        .and_then(|v| v.as_object());
-                    match entry {
-                        Some(entry) if !entry.is_empty() => {
+        // Route 1: Android PDP batch (batchQueryCache). Measured
+        // 2026-12-08 (Z13): entries are nested under
+        // data.result[product_id] — the old direct data[product_id]
+        // lookup never matched, so this route silently produced
+        // nothing and every call fell through to the gated web
+        // route. The cache also holds only the en_US/USD rendition:
+        // any other _lang/_currency pair answers SUCCESS with an
+        // empty result (verified for ja_JP/JPY, de_DE/EUR,
+        // ko_KR/KRW and mixed pairs). So try the caller's rendition
+        // first, then the cached global rendition, and label the
+        // output with the rendition actually returned.
+        let mut renditions: Vec<(&str, &str, &str, bool)> =
+            vec![(locale, currency, ship_to, false)];
+        if locale != "en_US" || currency != "USD" {
+            renditions.push(("en_US", "USD", "US", true));
+        }
+        for (r_locale, r_currency, r_ship, is_global_fallback) in renditions {
+            match self
+                .call_android_pdp_batch(&product_id, r_locale, r_currency, r_ship, &source_url)
+                .await
+            {
+                Ok(call) => {
+                    if call.category != "success" {
+                        // A blocking category (e.g. a transient
+                        // FAIL_SYS_ILLEGAL_ACCESS burst response,
+                        // measured 2026-12-08 Z13) does not end the
+                        // call here: the other rendition — and the
+                        // later routes — are separate API surfaces
+                        // and may still answer. It is recorded and
+                        // surfaced via route_errors if nothing
+                        // succeeds.
+                        route_errors.push(format!(
+                            "direct_mtop_android_pdp_batch: protocol[{}]",
+                            call.category
+                        ));
+                        if is_blocking_category(&call.category) {
+                            continue;
+                        }
+                        break;
+                    }
+                    match extract_batch_entry(&call.response, &product_id) {
+                        Some(entry) => {
                             let normalized = normalize_android_pdp_result(
                                 &product_id,
-                                &Value::Object(entry.clone()),
+                                &entry,
                                 &source_url,
-                                locale,
-                                currency,
+                                r_locale,
+                                r_currency,
                                 "direct_mtop_android_pdp_batch",
+                                true,
                             );
                             if detail_accepted(&normalized, &product_id) {
                                 let mut out = normalized;
                                 out["ok"] = json!(true);
                                 out["http_status"] = json!(call.http_status);
                                 out["attempts"] = json!(call.attempts);
+                                if is_global_fallback {
+                                    out["requested_locale"] = json!(locale);
+                                    out["requested_currency"] = json!(currency);
+                                    if let Some(w) = out["warnings"].as_array_mut() {
+                                        w.push(json!(format!(
+                                            "requested rendition {}/{} is not in the PDP cache; this detail is the cached en_US/USD rendition (prices in USD, shipping rendition US)",
+                                            locale, currency
+                                        )));
+                                    }
+                                }
                                 return out;
                             }
                             route_errors.push("direct_mtop_android_pdp_batch: parsed detail failed acceptance (id match/meaningful data)".to_string());
+                            break;
                         }
-                        _ => route_errors.push(
-                            "direct_mtop_android_pdp_batch: no entry for product id".to_string(),
-                        ),
+                        None => {
+                            if is_global_fallback {
+                                route_errors.push("direct_mtop_android_pdp_batch: no cached entry for product id (requested rendition or en_US/USD)".to_string());
+                            }
+                            continue;
+                        }
                     }
                 }
+                Err(e) => {
+                    route_errors.push(format!("direct_mtop_android_pdp_batch: transport: {}", e));
+                    break;
+                }
             }
-            Err(e) => route_errors.push(format!("direct_mtop_android_pdp_batch: transport: {}", e)),
         }
 
         // Route 2: Android PDP main.query
@@ -590,9 +629,6 @@ impl AliExpressClient {
             .await
         {
             Ok(call) => {
-                if is_blocking_category(&call.category) {
-                    return blocked_json(&product_id, "direct_mtop_android_pdp_main", &call);
-                }
                 if call.category != "success" {
                     route_errors.push(format!(
                         "direct_mtop_android_pdp_main: protocol[{}]",
@@ -621,6 +657,7 @@ impl AliExpressClient {
                                     locale,
                                     currency,
                                     "direct_mtop_android_pdp_main",
+                                    false,
                                 );
                                 if detail_accepted(&normalized, &product_id) {
                                     let mut out = normalized;
@@ -640,6 +677,51 @@ impl AliExpressClient {
             Err(e) => route_errors.push(format!("direct_mtop_android_pdp_main: transport: {}", e)),
         }
 
+        // Route 2b: SKU query with the default selection
+        // (mtop.aliexpress.pdp.sku.query, empty localSelectedSkuId).
+        // Measured 2026-12-08 (Z13): unlike batchQueryCache this API
+        // renders per requested locale/currency and answers for
+        // products the PDP cache does not hold. It prices only the
+        // default-selected SKU, so it is a fallback, not the primary
+        // route.
+        match self
+            .call_sku_query_default(&product_id, locale, currency, ship_to, &source_url)
+            .await
+        {
+            Ok(call) => {
+                if call.category != "success" {
+                    route_errors.push(format!(
+                        "direct_mtop_android_pdp_sku_query: protocol[{}]",
+                        call.category
+                    ));
+                } else {
+                    match normalize_sku_query_result(
+                        &product_id,
+                        &call.response,
+                        &source_url,
+                        locale,
+                        currency,
+                    ) {
+                        Some(normalized) if detail_accepted(&normalized, &product_id) => {
+                            let mut out = normalized;
+                            out["ok"] = json!(true);
+                            out["http_status"] = json!(call.http_status);
+                            out["attempts"] = json!(call.attempts);
+                            return out;
+                        }
+                        _ => route_errors.push(
+                            "direct_mtop_android_pdp_sku_query: no usable default-SKU detail"
+                                .to_string(),
+                        ),
+                    }
+                }
+            }
+            Err(e) => route_errors.push(format!(
+                "direct_mtop_android_pdp_sku_query: transport: {}",
+                e
+            )),
+        }
+
         // Route 3: web PDP (request built by build_web_pdp_data and
         // executed by call_web_pdp so the route is directly testable,
         // S1-6).
@@ -649,7 +731,9 @@ impl AliExpressClient {
         {
             Ok(call) => {
                 if is_blocking_category(&call.category) {
-                    return blocked_json(&product_id, "direct_mtop_web_pdp", &call);
+                    let mut out = blocked_json(&product_id, "direct_mtop_web_pdp", &call);
+                    out["route_errors"] = json!(route_errors);
+                    return out;
                 }
                 if call.category != "success" {
                     let mut out = mtop_failure_json("get_product", &call);
@@ -1333,6 +1417,36 @@ impl AliExpressClient {
         .await
     }
 
+    /// SKU query with the default selection (empty
+    /// `localSelectedSkuId`): the server answers with the product's
+    /// default SKU priced in the requested locale/currency
+    /// (measured 2026-12-08, Z13).
+    async fn call_sku_query_default(
+        &self,
+        product_id: &str,
+        locale: &str,
+        currency: &str,
+        ship_to: &str,
+        referer: &str,
+    ) -> Result<MtopCall> {
+        let request = build_sku_query_request(
+            product_id,
+            "",
+            locale,
+            currency,
+            ship_to,
+            &SkuSelectionOptions::default(),
+        );
+        self.signed_mtop_request_with_retry(
+            "acs.aliexpress.com",
+            request.api,
+            request.version,
+            &request.data,
+            referer,
+        )
+        .await
+    }
+
     async fn set_region_cookies(&self, host: &str, locale: &str, currency: &str, ship_to: &str) {
         let site = site_for_locale(locale);
         let cookie_value = format!(
@@ -1808,6 +1922,67 @@ fn extract_android_pdp_entry(response: &Value, product_id: &str) -> Option<(Valu
     let data_val = Value::Object(data.clone());
     if looks_like_android_pdp_result(&data_val) {
         return Some((data_val, false));
+    }
+    None
+}
+
+/// Locate the batchQueryCache entry for a product. Measured shape
+/// (2026-12-08, Z13): entries are nested under
+/// `data.result[product_id]`; the historical direct
+/// `data[product_id]` form is kept as the first check. A hit is
+/// key-matched by construction — the server returned this entry
+/// under the requested product id's key (the payload's own declared
+/// productId is an internal item id from a different id namespace
+/// and routinely differs).
+fn extract_batch_entry(response: &Value, product_id: &str) -> Option<Value> {
+    let data = response.get("data")?.as_object()?;
+    if let Some(direct) = data.get(product_id) {
+        if direct.is_object() && direct.as_object().is_some_and(|o| !o.is_empty()) {
+            return Some(direct.clone());
+        }
+    }
+    if let Some(result) = data.get("result").and_then(|r| r.as_object()) {
+        if let Some(entry) = result.get(product_id) {
+            if entry.is_object() && entry.as_object().is_some_and(|o| !o.is_empty()) {
+                return Some(entry.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Shipping block of an Android PDP entry: the freightInfo floor's
+/// first layout result's bizData (measured 2026-12-08, Z13:
+/// displayAmount/formattedAmount carry the fee, deliveryDayMin/Max
+/// the ETA window, shipFrom/shipTo the route).
+fn extract_android_shipping(result: &Value) -> Option<Value> {
+    let data = result.get("data")?.as_object()?;
+    for block in data.values() {
+        let Some(fi) = block.get("fields").and_then(|f| f.get("freightInfo")) else {
+            continue;
+        };
+        let Some(list) = fi
+            .get("originalLayoutResultList")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        let Some(biz) = list.first().and_then(|v| v.get("bizData")) else {
+            continue;
+        };
+        return Some(json!({
+            "ship_from": biz.get("shipFrom"),
+            "ship_from_code": biz.get("shipFromCode"),
+            "ship_to": biz.get("shipTo"),
+            "ship_to_code": biz.get("shipToCode"),
+            "amount": biz.get("displayAmount"),
+            "formatted_amount": biz.get("formattedAmount"),
+            "currency": biz.get("currency").or(biz.get("displayCurrency")),
+            "fee_type": biz.get("shippingFee"),
+            "provider": biz.get("deliveryProviderName").or(biz.get("company")),
+            "delivery_days_min": biz.get("deliveryDayMin"),
+            "delivery_days_max": biz.get("deliveryDayMax"),
+        }));
     }
     None
 }
@@ -2699,17 +2874,34 @@ fn parse_sku_properties(props: &Value) -> Vec<Value> {
         let has_image = to_bool(prop.get("hasSkuImage"), Some(false)).unwrap_or(false);
         if let Some(vals) = prop.get("skuPropertyValues").and_then(|v| v.as_array()) {
             let values: Vec<Value> = vals.iter().map(|v| {
+                // The sku.query app shape names the same fields
+                // differently (propertyValue* / skuPropertyImagePath,
+                // measured 2026-12-08, Z13); accept both.
                 let name = v.get("definitionName")
                     .or(v.get("displayName"))
                     .or(v.get("name"))
+                    .or(v.get("propertyValueDefinitionName"))
+                    .or(v.get("propertyValueDisplayName"))
+                    .or(v.get("propertyValueName"))
                     .and_then(|n| n.as_str())
                     .unwrap_or("");
+                let value_id = {
+                    let s = json_value_to_string(v.get("propertyValueId"));
+                    if s.is_empty() {
+                        json_value_to_string(v.get("propertyValueIdLong"))
+                    } else {
+                        s
+                    }
+                };
                 let mut entry = json!({
                     "name": clean_text(name),
-                    "display_name": v.get("displayName").and_then(|n| n.as_str()).map(clean_text),
-                    "value_id": json_value_to_string(v.get("propertyValueId")),
+                    "display_name": v.get("displayName").or(v.get("propertyValueDisplayName")).and_then(|n| n.as_str()).map(clean_text),
+                    "value_id": value_id,
                 });
-                if has_image {
+                let app_img = v.get("skuPropertyImagePath").and_then(|x| x.as_str());
+                if let Some(img) = app_img {
+                    entry["image"] = json!(normalize_url(img, "https://www.aliexpress.com/"));
+                } else if has_image {
                     if let Some(img) = v.get("imagePath").and_then(|x| x.as_str()) {
                         entry["image"] = json!(normalize_url(img, "https://www.aliexpress.com/"));
                     }
@@ -2875,6 +3067,7 @@ pub fn extract_sku_combinations(payload: &Value) -> Vec<Value> {
     variants
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalize_android_pdp_result(
     product_id: &str,
     result: &Value,
@@ -2882,6 +3075,7 @@ fn normalize_android_pdp_result(
     locale: &str,
     currency: &str,
     source: &str,
+    key_matched: bool,
 ) -> Value {
     let mut warnings: Vec<String> = Vec::new();
     let global = result.get("global").cloned().unwrap_or(json!({}));
@@ -2907,15 +3101,32 @@ fn normalize_android_pdp_result(
     .flatten()
     .map(|v| value_to_string(Some(v)))
     .find(|s| !s.is_empty());
+    // Key-matched entries (batch route) are identity-confirmed by
+    // the response key itself: the payload's declared productId is
+    // an internal item id from a different namespace (measured
+    // 2026-12-08, Z13: requesting 1005009881152537 returns an entry
+    // declaring 3256809694837785 for the same product), so a
+    // mismatch is recorded as `item_id`, not treated as a different
+    // product. Loose candidates (key_matched=false) keep the
+    // historical behaviour.
     let (out_product_id, id_warning) = match &declared_id {
+        Some(d) if d != product_id && key_matched => (
+            product_id.to_string(),
+            Some(format!(
+                "payload declares internal item id {}; entry was returned under the requested product id key",
+                d
+            )),
+        ),
         Some(d) if d != product_id => (
             d.clone(),
-            Some("product id declared by the response differs from the requested id"),
+            Some(
+                "product id declared by the response differs from the requested id".to_string(),
+            ),
         ),
         Some(_) => (product_id.to_string(), None),
         None => (
             product_id.to_string(),
-            Some("response carries no verifiable product id"),
+            Some("response carries no verifiable product id".to_string()),
         ),
     };
     if let Some(w) = id_warning {
@@ -3005,6 +3216,40 @@ fn normalize_android_pdp_result(
         "source": source,
         "warnings": warnings,
     });
+    if key_matched {
+        if let Some(d) = &declared_id {
+            if d != product_id {
+                out["item_id"] = json!(d);
+            }
+        }
+    }
+    // Shipping (freightInfo floor) and the default-selected SKU's
+    // price/stock (bizContext selectSKUPriceInfo), measured
+    // 2026-12-08 (Z13). Per-SKU prices for non-default SKUs are not
+    // in this payload; the price range is in priceInfo.
+    if let Some(shipping) = extract_android_shipping(result) {
+        out["shipping"] = shipping;
+    }
+    let select_sku = biz.get("selectSKUPriceInfo").cloned().unwrap_or(json!({}));
+    if select_sku.as_object().is_some_and(|o| !o.is_empty()) {
+        let stock_qty = to_int(select_sku.get("skuStock"));
+        let salable = to_bool(select_sku.get("salable"), None);
+        out["selected_sku"] = json!({
+            "sku_id": json_value_to_string(select_sku.get("skuId")),
+            "sku_attr": select_sku.get("skuAttr"),
+            "price": select_sku.get("skuAmount"),
+            "stock": stock_qty,
+            "salable": salable,
+        });
+        if let Some(q) = stock_qty {
+            out["stock"] = json!({"quantity": q, "available": q > 0 && salable.unwrap_or(true)});
+        }
+    }
+    if out.get("stock").is_none() {
+        if let Some(has) = to_bool(item_info.get("hasStock"), None) {
+            out["stock"] = json!({"available": has});
+        }
+    }
     if !sku_variants.is_empty() {
         out["sku_variants"] = json!(sku_variants);
     }
@@ -3018,6 +3263,181 @@ fn normalize_android_pdp_result(
         out["description_url"] = json!(url);
     }
     out
+}
+
+/// Normalize a default-selection sku.query response (measured
+/// 2026-12-08, Z13). Shape: data.result.{data,global}, where the
+/// data blocks are presentation floors (title / sku properties /
+/// price / quantity / header images, under locale-dependent keys)
+/// and global.context.priceList[0] carries the structured facts:
+/// productId (the identity check), skuId/skuAttr, skuAmount,
+/// skuActivityPriceVO (activity price + stock), salable,
+/// sellerAdminSeq and deliveryTime. Returns None when the
+/// priceList entry does not confirm the requested product.
+fn normalize_sku_query_result(
+    product_id: &str,
+    response: &Value,
+    source_url: &str,
+    locale: &str,
+    currency: &str,
+) -> Option<Value> {
+    let result = response.get("data")?.get("result")?;
+    let blocks = result.get("data")?.as_object()?;
+    let context = result
+        .get("global")
+        .and_then(|g| g.get("context"))
+        .cloned()
+        .unwrap_or(json!({}));
+    let price_entry = context
+        .get("priceList")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .cloned()?;
+    if value_to_string(price_entry.get("productId")) != product_id {
+        return None;
+    }
+
+    // Presentation floors: classify by the fields they carry, not
+    // by their locale-dependent block keys.
+    let mut title = "";
+    let mut sku_props: Option<Value> = None;
+    let mut images: Vec<String> = Vec::new();
+    let mut max_buy: Option<i64> = None;
+    for block in blocks.values() {
+        let Some(fields) = block.get("fields") else {
+            continue;
+        };
+        if let Some(text) = fields.get("text").and_then(|v| v.as_str()) {
+            if title.is_empty() && !text.is_empty() {
+                title = text;
+            }
+        }
+        if let Some(props) = fields.get("skuProperties") {
+            sku_props = Some(props.clone());
+        }
+        if let Some(arr) = fields.get("skuImages").and_then(|v| v.as_array()) {
+            for img in arr {
+                if let Some(u) = img.as_str() {
+                    let n = normalize_url(u, "https://www.aliexpress.com/");
+                    if !n.is_empty() && !images.contains(&n) {
+                        images.push(n);
+                    }
+                }
+            }
+        }
+        if max_buy.is_none() {
+            max_buy = to_int(fields.get("maxBuyCount"));
+        }
+    }
+
+    // Prices: the activity amount (when the product is on a
+    // promotion) is the effective price; skuAmount is the regular
+    // price. Both arrive as {currency, formatedAmount, value}.
+    let amount_input = |v: &Value| -> Value {
+        let mut m = serde_json::Map::new();
+        if let Some(c) = v.get("currency") {
+            m.insert("currency".to_string(), c.clone());
+        }
+        if let Some(f) = v.get("formatedAmount") {
+            m.insert("formattedPrice".to_string(), f.clone());
+        }
+        if let Some(val) = v.get("value") {
+            m.insert("value".to_string(), val.clone());
+        }
+        Value::Object(m)
+    };
+    let activity = price_entry
+        .get("skuActivityPriceVO")
+        .and_then(|vo| vo.get("skuActivityAmount"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let regular = price_entry.get("skuAmount").cloned().unwrap_or(Value::Null);
+    let price_detail = if !activity.is_null() {
+        build_price(&amount_input(&activity), Some(currency))
+    } else {
+        None
+    }
+    .or_else(|| {
+        if regular.is_null() {
+            None
+        } else {
+            build_price(&amount_input(&regular), Some(currency))
+        }
+    });
+
+    let stock_qty = price_entry
+        .get("skuActivityPriceVO")
+        .and_then(|vo| to_int(vo.get("skuActivityStock")))
+        .or(max_buy);
+    let salable = to_bool(price_entry.get("salable"), None);
+    let sku_id = {
+        let s = value_to_string(price_entry.get("skuIdStr"));
+        if s.is_empty() {
+            value_to_string(price_entry.get("skuId"))
+        } else {
+            s
+        }
+    };
+    if let Some(img) = price_entry.get("skuImage").and_then(|v| v.as_str()) {
+        let n = normalize_url(img, "https://www.aliexpress.com/");
+        if !n.is_empty() && !images.contains(&n) {
+            images.push(n);
+        }
+    }
+
+    let sku_variants = sku_props
+        .as_ref()
+        .map(parse_sku_properties)
+        .unwrap_or_default();
+
+    let mut warnings = vec![
+        "detail from the sku.query route: only the default-selected SKU is priced; other SKUs appear as properties without individual prices".to_string(),
+        "shipping fee is not provided by the sku.query route".to_string(),
+    ];
+    if title.trim().is_empty() {
+        warnings.push("missing product title".to_string());
+    }
+    if price_detail.is_none() {
+        warnings.push("missing product price".to_string());
+    }
+
+    let mut out = json!({
+        "provider": "aliexpress",
+        "product_id": product_id,
+        "url": canonical_product_url(product_id),
+        "source_url": source_url,
+        "locale": locale,
+        "currency": currency,
+        "source": "direct_mtop_android_pdp_sku_query",
+        "title": clean_text(title),
+        "price_detail": price_detail,
+        "price": {
+            "sku_amount": regular,
+            "activity_amount": activity,
+        },
+        "store": {
+            "name": Value::Null,
+            "seller_id": price_entry.get("sellerAdminSeq"),
+        },
+        "images": images,
+        "selected_sku": {
+            "sku_id": sku_id,
+            "sku_attr": price_entry.get("skuAttr"),
+            "stock": stock_qty,
+            "salable": salable,
+        },
+        "warnings": warnings,
+    });
+    if let Some(q) = stock_qty {
+        out["stock"] = json!({"quantity": q, "available": q > 0 && salable.unwrap_or(true)});
+    }
+    if let Some(days) = to_int(price_entry.get("deliveryTime")) {
+        out["shipping"] = json!({"delivery_days": days});
+    }
+    if !sku_variants.is_empty() {
+        out["sku_variants"] = json!(sku_variants);
+    }
+    Some(out)
 }
 
 fn normalize_reviews(data: &Value) -> Vec<Value> {
@@ -5099,10 +5519,141 @@ mod tests {
             "en_US",
             "USD",
             "direct_mtop_android_pdp_batch",
+            false,
         );
         let combinations = out["sku_combinations"].as_array().expect("combinations");
         assert_eq!(combinations.len(), 1);
         assert_eq!(combinations[0]["sku_id"], "120000001");
+    }
+
+    // ---- Z13: batch cache entry shape + key-matched acceptance ----
+    // Shapes below are trimmed from the measured 2026-12-08 payload
+    // for product 1005009881152537 (batchQueryCache, en_US/USD).
+
+    #[test]
+    fn test_z13_batch_entry_result_keyed() {
+        let response = json!({
+            "data": {"result": {"1005009881152537": {"global": {}, "data": {}}}}
+        });
+        let entry = extract_batch_entry(&response, "1005009881152537").expect("entry");
+        assert!(entry.get("global").is_some());
+        let empty = json!({"data": {"result": {}}});
+        assert!(extract_batch_entry(&empty, "1005009881152537").is_none());
+        let direct = json!({"data": {"1005009881152537": {"global": {}, "data": {}}}});
+        assert!(extract_batch_entry(&direct, "1005009881152537").is_some());
+    }
+
+    #[test]
+    fn test_z13_normalize_key_matched_internal_id_shipping_stock() {
+        let entry = json!({
+            "global": {"bizContext": {
+                "productInfo": {"productId": "3256809694837785", "subject": "Probe Title",
+                                "mainImages": [{"imageUrl": "https://ae-pic-a1.aliexpress-media.com/kf/a.jpg"}]},
+                "itemInfo": {"itemId": "3256809694837785", "hasStock": true},
+                "priceInfo": {
+                    "saleMinPrice": {"amountCent": "$8.04", "currencyCode": "USD", "value": 8.04},
+                    "saleMaxPrice": {"amountCent": "$30.00", "currencyCode": "USD", "value": 30.0}
+                },
+                "sellerInfo": {"sellerId": 225996568, "storeName": "Sinstar Store", "storeId": "4374094"},
+                "selectSKUPriceInfo": {"skuId": 12000050462830428i64, "skuAttr": "14:10#WSON 6X8",
+                    "skuAmount": {"amountCent": "$8.04", "currencyCode": "USD", "value": 8.04},
+                    "skuStock": 1585, "salable": true}
+            }},
+            "data": {
+                "galaxy_main_sku_pic_1": {"fields": {"skuProperties": [
+                    {"skuPropertyId": 14, "skuPropertyName": "Color", "hasSkuImage": true,
+                     "skuPropertyValues": [{"definitionName": "WSON 6X8", "propertyValueId": 10, "imagePath": "https://ae-pic-a1.aliexpress-media.com/kf/b.jpg"}]}
+                ]}},
+                "galaxy_main_expression_1": {"fields": {"freightInfo": {"originalLayoutResultList": [
+                    {"bizData": {"shipFrom": "China", "shipFromCode": "CN", "shipTo": "Miami", "shipToCode": "US",
+                                 "displayAmount": 1.99, "formattedAmount": "$1.99", "currency": "USD",
+                                 "shippingFee": "charge", "deliveryProviderName": "AliExpress Selection Standard Shipping",
+                                 "deliveryDayMin": 6, "deliveryDayMax": 11}}
+                ]}}}
+            }
+        });
+        let out = normalize_android_pdp_result(
+            "1005009881152537",
+            &entry,
+            "https://www.aliexpress.com/item/1005009881152537.html",
+            "en_US",
+            "USD",
+            "direct_mtop_android_pdp_batch",
+            true,
+        );
+        assert_eq!(out["product_id"], "1005009881152537");
+        assert_eq!(out["item_id"], "3256809694837785");
+        assert!(detail_accepted(&out, "1005009881152537"), "out: {}", out);
+        assert_eq!(out["title"], "Probe Title");
+        assert_eq!(out["shipping"]["amount"], 1.99);
+        assert_eq!(out["shipping"]["ship_to_code"], "US");
+        assert_eq!(out["shipping"]["delivery_days_max"], 11);
+        assert_eq!(out["stock"]["quantity"], 1585);
+        assert_eq!(out["stock"]["available"], true);
+        assert_eq!(out["selected_sku"]["sku_id"], "12000050462830428");
+        let variants = out["sku_variants"].as_array().expect("sku variants");
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0]["values"][0]["name"], "WSON 6X8");
+    }
+
+    #[test]
+    fn test_z13_sku_query_normalize() {
+        // Trimmed from the measured 2026-12-08 sku.query payload
+        // for product 1005010797152160 (en_US/USD).
+        let response = json!({
+            "data": {"result": {
+                "global": {"context": {"priceList": [{
+                    "productId": 1005010797152160i64,
+                    "skuId": 12000053535378163i64, "skuIdStr": "12000053535378163",
+                    "skuAttr": "14:366#SOP8 150MIL",
+                    "skuAmount": {"currency": "USD", "formatedAmount": "$8.97", "value": 8.97},
+                    "skuActivityPriceVO": {
+                        "skuActivityAmount": {"currency": "USD", "formatedAmount": "$1.09", "value": 1.09},
+                        "skuActivityStock": 1113
+                    },
+                    "salable": true, "sellerAdminSeq": 225996568, "deliveryTime": 7,
+                    "skuImage": "/img/wsproduct/sku/x.jpg"
+                }]}},
+                "data": {
+                    "us_sku_product_title_1": {"fields": {"text": "SOP8 Probe"}},
+                    "us_sku_sku_1": {"fields": {"selectedSkuId": 12000053535378163i64, "skuProperties": [
+                        {"skuPropertyId": 14, "skuPropertyName": "Color", "hasSkuImage": false,
+                         "skuPropertyValues": [{"propertyValueName": "White", "propertyValueIdLong": 29, "skuPropertyImagePath": "https://ae-pic-a1.aliexpress-media.com/kf/c.jpg"}]}
+                    ]}},
+                    "us_sku_header_1": {"fields": {"skuImages": ["https://ae-pic-a1.aliexpress-media.com/kf/d.jpg"]}},
+                    "us_sku_quantity_1": {"fields": {"maxBuyCount": "1", "skuId": 12000053535378163i64}}
+                }
+            }}
+        });
+        let out = normalize_sku_query_result(
+            "1005010797152160",
+            &response,
+            "https://www.aliexpress.com/item/1005010797152160.html",
+            "en_US",
+            "USD",
+        )
+        .expect("normalized");
+        assert_eq!(out["product_id"], "1005010797152160");
+        assert_eq!(out["title"], "SOP8 Probe");
+        assert_eq!(out["price_detail"]["amount"], "1.09");
+        assert_eq!(out["price_detail"]["currency"], "USD");
+        assert_eq!(out["stock"]["quantity"], 1113);
+        assert_eq!(out["selected_sku"]["sku_id"], "12000053535378163");
+        assert_eq!(out["shipping"]["delivery_days"], 7);
+        let variants = out["sku_variants"].as_array().expect("sku variants");
+        assert_eq!(variants[0]["values"][0]["name"], "White");
+        assert_eq!(variants[0]["values"][0]["value_id"], "29");
+        assert!(detail_accepted(&out, "1005010797152160"), "out: {}", out);
+        // Identity guard: a priceList entry for another product is
+        // rejected outright.
+        assert!(normalize_sku_query_result(
+            "1005000000000000",
+            &response,
+            "https://www.aliexpress.com/item/1005000000000000.html",
+            "en_US",
+            "USD",
+        )
+        .is_none());
     }
 
     // ---- S1-6: PDP route request builders (offline) ----
@@ -5234,6 +5785,31 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "live network test (Z13: reported get_product failure, ja_JP defaults)"]
+    async fn test_live_get_product_reported_ids_ja() {
+        // The 2026-12-08 field report: every product failed with
+        // the web route's RGV587 because the batch route never
+        // matched its entry. With ja_JP/JPY/JP defaults the first
+        // three ids resolve through the cached en_US/USD batch
+        // rendition and the fourth through sku.query.
+        let client = AliExpressClient::new();
+        for pid in [
+            "1005009881152537",
+            "1005010580816387",
+            "1005012566242827",
+            "1005010797152160",
+        ] {
+            let detail = client.get_product(pid, "ja_JP", "JPY", "JP").await;
+            assert_eq!(
+                detail["ok"], true,
+                "get_product FAILED for {}: {}",
+                pid, detail
+            );
+            assert_eq!(detail["product_id"].as_str().unwrap(), pid);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "live network test (AE-RUST-029)"]
     async fn test_live_search_empty_query() {
         let client = AliExpressClient::new();
@@ -5330,11 +5906,26 @@ mod tests {
             .call_android_pdp_main(&pid, "en_US", "USD", "US", &source_url)
             .await
             .expect("route2 transport failed");
-        assert_eq!(
-            call.category, "success",
-            "route2 pdp.main.query not successful: ret={:?}",
-            call.ret
-        );
+        // The H5 entrance for pdp.main.query is closed (measured
+        // 2026-12-08, Z13): the gateway answers
+        // FAIL_SYS_UNAUTHORIZED_ENTRANCE for every product — the
+        // app calls this API through its token-bearing native
+        // entrance, not the H5 gateway. The production get_product
+        // path does not depend on this route (batch + sku.query
+        // serve it). Accept exactly two outcomes: success (the
+        // entrance reopened — full assertions below) or the
+        // unauthorized-entrance failure. Anything else is a real
+        // failure.
+        if call.category != "success" {
+            assert!(
+                call.ret
+                    .iter()
+                    .any(|r| r.contains("FAIL_SYS_UNAUTHORIZED_ENTRANCE")),
+                "route2 failure without FAIL_SYS_UNAUTHORIZED_ENTRANCE: ret={:?}",
+                call.ret
+            );
+            return;
+        }
         let (entry, _matched_by_key) =
             extract_android_pdp_entry(&call.response, &pid).expect("route2: no PDP entry found");
         let normalized = normalize_android_pdp_result(
@@ -5344,6 +5935,7 @@ mod tests {
             "en_US",
             "USD",
             "direct_mtop_android_pdp_main",
+            false,
         );
         assert!(
             detail_accepted(&normalized, &pid),
@@ -5383,11 +5975,15 @@ mod tests {
         // verification classification with that ret. Anything else
         // is a real failure.
         if call.category == "verification" {
+            // Z13 (2026-12-08): the gate now also answers
+            // RGV587_ERROR (with a login-page URL in data) for
+            // existing products; both rets are the same
+            // verification wall.
             assert!(
                 call.ret
                     .iter()
-                    .any(|r| r.contains("FAIL_SYS_USER_VALIDATE")),
-                "route3 verification without FAIL_SYS_USER_VALIDATE: ret={:?}",
+                    .any(|r| { r.contains("FAIL_SYS_USER_VALIDATE") || r.contains("RGV587") }),
+                "route3 verification without FAIL_SYS_USER_VALIDATE/RGV587: ret={:?}",
                 call.ret
             );
             return;
