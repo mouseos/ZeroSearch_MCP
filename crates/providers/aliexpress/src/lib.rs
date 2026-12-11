@@ -568,10 +568,8 @@ impl AliExpressClient {
                         // and may still answer. It is recorded and
                         // surfaced via route_errors if nothing
                         // succeeds.
-                        route_errors.push(format!(
-                            "direct_mtop_android_pdp_batch: protocol[{}]",
-                            call.category
-                        ));
+                        route_errors
+                            .push(route_protocol_error("direct_mtop_android_pdp_batch", &call));
                         if is_blocking_category(&call.category) {
                             continue;
                         }
@@ -623,17 +621,71 @@ impl AliExpressClient {
             }
         }
 
-        // Route 2: Android PDP main.query
+        // Route 2: web PDP (request built by build_web_pdp_data and
+        // executed by call_web_pdp so the route is directly testable,
+        // S1-6). It runs before the Android main/sku routes: measured
+        // 2026-12-11 (Z14, Issue #7), the H5 entrances for
+        // pdp.main.query and pdp.sku.query both answer
+        // FAIL_SYS_UNAUTHORIZED_ENTRANCE for every product (sku.query
+        // still answered on 2026-12-08, Z13), while the web route
+        // intermittently succeeds and then carries the full module
+        // set (PRICE / SKU / SHIPPING / QUANTITY_PC). A blocking web
+        // response no longer aborts the call: it is recorded and the
+        // remaining routes still get their chance; the web call is
+        // kept for the final error surface.
+        let mut web_call: Option<MtopCall> = None;
+        match self
+            .call_web_pdp(&product_id, locale, currency, ship_to, &source_url)
+            .await
+        {
+            Ok(call) => {
+                if call.category == "success" {
+                    let result = call
+                        .response
+                        .get("data")
+                        .and_then(|d| d.get("result"))
+                        .cloned()
+                        .unwrap_or(json!({}));
+                    if result.as_object().is_none_or(|o| o.is_empty()) {
+                        route_errors.push("direct_mtop_web_pdp: empty data.result".to_string());
+                    } else {
+                        let normalized = normalize_pdp_result(
+                            &product_id,
+                            &result,
+                            &source_url,
+                            locale,
+                            currency,
+                        );
+                        if detail_accepted(&normalized, &product_id) {
+                            let mut out = normalized;
+                            out["ok"] = json!(true);
+                            out["http_status"] = json!(call.http_status);
+                            out["attempts"] = json!(call.attempts);
+                            return out;
+                        }
+                        route_errors.push("direct_mtop_web_pdp: parsed detail failed acceptance (id match/meaningful data)".to_string());
+                    }
+                } else {
+                    route_errors.push(route_protocol_error("direct_mtop_web_pdp", &call));
+                }
+                web_call = Some(call);
+            }
+            Err(e) => {
+                route_errors.push(format!("direct_mtop_web_pdp: transport: {}", e));
+            }
+        }
+
+        // Route 3: Android PDP main.query. The H5 entrance is closed
+        // (FAIL_SYS_UNAUTHORIZED_ENTRANCE, measured 2026-12-08 Z13
+        // and again 2026-12-11 Z14); kept as a fallback in case the
+        // entrance reopens, with the actual ret surfaced.
         match self
             .call_android_pdp_main(&product_id, locale, currency, ship_to, &source_url)
             .await
         {
             Ok(call) => {
                 if call.category != "success" {
-                    route_errors.push(format!(
-                        "direct_mtop_android_pdp_main: protocol[{}]",
-                        call.category
-                    ));
+                    route_errors.push(route_protocol_error("direct_mtop_android_pdp_main", &call));
                 } else {
                     match extract_android_pdp_entry(&call.response, &product_id) {
                         Some((entry, matched_by_key)) => {
@@ -677,22 +729,23 @@ impl AliExpressClient {
             Err(e) => route_errors.push(format!("direct_mtop_android_pdp_main: transport: {}", e)),
         }
 
-        // Route 2b: SKU query with the default selection
+        // Route 3b: SKU query with the default selection
         // (mtop.aliexpress.pdp.sku.query, empty localSelectedSkuId).
-        // Measured 2026-12-08 (Z13): unlike batchQueryCache this API
-        // renders per requested locale/currency and answers for
-        // products the PDP cache does not hold. It prices only the
-        // default-selected SKU, so it is a fallback, not the primary
-        // route.
+        // Measured 2026-12-08 (Z13) answering per requested
+        // locale/currency for uncached products, but its H5 entrance
+        // closed by 2026-12-11 (Z14: FAIL_SYS_UNAUTHORIZED_ENTRANCE
+        // for the Z13 success product too, every locale/host/
+        // clientType/session-warming variant). Kept as a fallback in
+        // case the entrance reopens.
         match self
             .call_sku_query_default(&product_id, locale, currency, ship_to, &source_url)
             .await
         {
             Ok(call) => {
                 if call.category != "success" {
-                    route_errors.push(format!(
-                        "direct_mtop_android_pdp_sku_query: protocol[{}]",
-                        call.category
+                    route_errors.push(route_protocol_error(
+                        "direct_mtop_android_pdp_sku_query",
+                        &call,
                     ));
                 } else {
                     match normalize_sku_query_result(
@@ -722,70 +775,52 @@ impl AliExpressClient {
             )),
         }
 
-        // Route 3: web PDP (request built by build_web_pdp_data and
-        // executed by call_web_pdp so the route is directly testable,
-        // S1-6).
+        // Route 4: search-card completion (Z14, Issue #7). When no
+        // PDP route answers (uncached product + closed Android
+        // entrances + web verification wall), the item page's
+        // og:title still identifies the product and a title search
+        // returns its card; an exact product_id match in the search
+        // items is the identity proof. This yields title / price /
+        // image only — no SKU, shipping or stock — and says so in
+        // warnings instead of pretending to be a full detail.
         match self
-            .call_web_pdp(&product_id, locale, currency, ship_to, &source_url)
+            .search_card_detail(&product_id, locale, currency, ship_to, &source_url)
             .await
         {
-            Ok(call) => {
-                if is_blocking_category(&call.category) {
-                    let mut out = blocked_json(&product_id, "direct_mtop_web_pdp", &call);
-                    out["route_errors"] = json!(route_errors);
-                    return out;
-                }
-                if call.category != "success" {
-                    let mut out = mtop_failure_json("get_product", &call);
-                    out["product_id"] = json!(product_id);
-                    out["route_errors"] = json!(route_errors);
-                    return out;
-                }
-                let result = call
-                    .response
-                    .get("data")
-                    .and_then(|d| d.get("result"))
-                    .cloned()
-                    .unwrap_or(json!({}));
-                if result.as_object().is_none_or(|o| o.is_empty()) {
-                    route_errors.push("direct_mtop_web_pdp: empty data.result".to_string());
-                    return json!({
-                        "provider": "aliexpress",
-                        "ok": false,
-                        "product_id": product_id,
-                        "error": {"message": "AliExpress PDP MTop returned no product result"},
-                        "route_errors": route_errors,
-                    });
-                }
-                let normalized =
-                    normalize_pdp_result(&product_id, &result, &source_url, locale, currency);
-                if detail_accepted(&normalized, &product_id) {
-                    let mut out = normalized;
-                    out["ok"] = json!(true);
-                    out["http_status"] = json!(call.http_status);
-                    out["attempts"] = json!(call.attempts);
-                    return out;
-                }
-                route_errors.push("direct_mtop_web_pdp: parsed detail failed acceptance (id match/meaningful data)".to_string());
-                json!({
-                    "provider": "aliexpress",
-                    "ok": false,
-                    "product_id": product_id,
-                    "error": {"message": format!("No PDP route produced meaningful data for product {}", product_id)},
-                    "route_errors": route_errors,
-                })
+            Ok(mut out) => {
+                out["ok"] = json!(true);
+                out["route_errors"] = json!(route_errors);
+                return out;
             }
-            Err(e) => {
-                route_errors.push(format!("direct_mtop_web_pdp: transport: {}", e));
-                json!({
-                    "provider": "aliexpress",
-                    "ok": false,
-                    "product_id": product_id,
-                    "error": {"message": format!("No PDP route produced meaningful data for product {}", product_id)},
-                    "route_errors": route_errors,
-                })
+            Err(reason) => {
+                route_errors.push(format!("direct_mtop_search_card: {}", reason));
             }
         }
+
+        // Final failure surface: prefer the web call's classified
+        // failure (the verification wall is the actionable signal),
+        // with every route's actual ret in route_errors.
+        if let Some(call) = &web_call {
+            if call.category != "success" {
+                let mut out = if is_blocking_category(&call.category) {
+                    blocked_json(&product_id, "direct_mtop_web_pdp", call)
+                } else {
+                    let mut out = mtop_failure_json("get_product", call);
+                    out["product_id"] = json!(product_id);
+                    out["source"] = json!("direct_mtop_web_pdp");
+                    out
+                };
+                out["route_errors"] = json!(route_errors);
+                return out;
+            }
+        }
+        json!({
+            "provider": "aliexpress",
+            "ok": false,
+            "product_id": product_id,
+            "error": {"message": format!("No PDP route produced meaningful data for product {}", product_id)},
+            "route_errors": route_errors,
+        })
     }
 
     pub async fn suggest_keywords(&self, keyword: &str, locale: &str, limit: i32) -> Value {
@@ -1447,6 +1482,102 @@ impl AliExpressClient {
         .await
     }
 
+    /// Route 4 (Z14, Issue #7): search-card completion for products
+    /// no PDP route can price. The item page is a CSR shell (no PDP
+    /// data embedded, measured 2026-12-11) but its og:title /
+    /// og:image meta tags are server-rendered; a title search then
+    /// returns the product's card, accepted only on an exact
+    /// product_id match. Returns Err(reason) for route_errors when
+    /// any step cannot confirm the product.
+    async fn search_card_detail(
+        &self,
+        product_id: &str,
+        locale: &str,
+        currency: &str,
+        ship_to: &str,
+        source_url: &str,
+    ) -> std::result::Result<Value, String> {
+        let page_url = format!("https://www.aliexpress.com/item/{}.html", product_id);
+        let response = self
+            .client
+            .get(&page_url)
+            .header("Accept", "text/html")
+            .send()
+            .await
+            .map_err(|e| format!("item page fetch failed: {}", e))?;
+        let status = response.status().as_u16();
+        let html = response
+            .text()
+            .await
+            .map_err(|e| format!("item page read failed: {}", e))?;
+        let (og_title, og_image) = parse_og_meta(&html);
+        let Some(og_title) = og_title.filter(|t| !t.trim().is_empty()) else {
+            return Err(format!(
+                "item page carried no og:title (http_status={}, body_len={})",
+                status,
+                html.len()
+            ));
+        };
+        // Query shape matters (measured 2026-12-11, Z14): the
+        // leading ~8 words match reliably, a 12-word query can
+        // return a handful of unrelated items, and the full title
+        // sometimes matches where the short form does not. Try up
+        // to three shapes, stopping on the exact-id match.
+        let queries = search_queries_from_og_title(&og_title);
+        if queries.is_empty() {
+            return Err("og:title produced an empty search query".to_string());
+        }
+        let mut attempts: Vec<String> = Vec::new();
+        let mut card: Option<Value> = None;
+        for query in &queries {
+            let search = self
+                .search_products(query, 1, 20, locale, currency, ship_to, "")
+                .await;
+            if search["ok"] != true {
+                let category = search["category"].as_str().unwrap_or("unknown");
+                let ret = search["ret"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                attempts.push(format!(
+                    "query {:?} failed: protocol[{}] ret=[{}]",
+                    query, category, ret
+                ));
+                continue;
+            }
+            let items = search["items"].as_array().cloned().unwrap_or_default();
+            attempts.push(format!("query {:?} returned {} items", query, items.len()));
+            if let Some(found) = items
+                .iter()
+                .find(|item| item["product_id"].as_str() == Some(product_id))
+            {
+                card = Some(found.clone());
+                break;
+            }
+        }
+        let Some(card) = card else {
+            return Err(format!(
+                "title search found no item with product_id {} ({})",
+                product_id,
+                attempts.join("; ")
+            ));
+        };
+        let card = &card;
+        Ok(normalize_search_card_detail(
+            product_id,
+            card,
+            og_image.as_deref(),
+            source_url,
+            locale,
+            currency,
+        ))
+    }
+
     async fn set_region_cookies(&self, host: &str, locale: &str, currency: &str, ship_to: &str) {
         let site = site_for_locale(locale);
         let cookie_value = format!(
@@ -1731,6 +1862,13 @@ fn classify_mtop(response: &Value) -> (String, Vec<String>, Option<String>) {
         "rate_limit"
     } else if has(&["ILLEGAL_ACCESS", "FAIL_SYS_ILLEGAL_ACCESS"]) {
         "illegal_access"
+    } else if has(&["UNAUTHORIZED_ENTRANCE", "FAIL_SYS_UNAUTHORIZED_ENTRANCE"]) {
+        // The H5 gateway refuses this API's entrance outright
+        // (measured 2026-12-08 for pdp.main.query and 2026-12-11
+        // for pdp.sku.query / sku.adjust / main.adjust, Z13/Z14):
+        // distinct from a generic protocol failure, so callers can
+        // tell a closed entrance from a transient block.
+        "unauthorized_entrance"
     } else if has(&[
         "SESSION_EXPIRED",
         "SESSION_TIMEOUT",
@@ -1764,6 +1902,27 @@ fn mtop_failure_json(context: &str, call: &MtopCall) -> Value {
         "http_status": call.http_status,
         "attempts": call.attempts,
     })
+}
+
+/// One route's protocol failure for `route_errors`, with the actual
+/// ret codes / HTTP status / attempt count (Z14, Issue #7): the old
+/// `protocol[<category>]` form hid e.g. FAIL_SYS_UNAUTHORIZED_ENTRANCE
+/// behind `protocol[failure]`, indistinguishable from a transient
+/// block.
+fn route_protocol_error(route: &str, call: &MtopCall) -> String {
+    let ret = if call.ret.is_empty() {
+        "no ret".to_string()
+    } else {
+        call.ret.join(", ")
+    };
+    let mut out = format!(
+        "{}: protocol[{}] ret=[{}] http_status={} attempts={}",
+        route, call.category, ret, call.http_status, call.attempts
+    );
+    if let Some(trace_id) = &call.trace_id {
+        out.push_str(&format!(" trace_id={}", trace_id));
+    }
+    out
 }
 
 /// Failure surface when a blocking category aborts get_product.
@@ -2732,6 +2891,124 @@ fn price_detail_is_none(item: &Value) -> bool {
         .unwrap_or(true)
 }
 
+/// Extract og:title / og:image from an item page's server-rendered
+/// meta tags (the page itself is a CSR shell with no PDP data,
+/// measured 2026-12-11, Z14). Attribute order in the tag varies, so
+/// each meta tag is scanned for both attributes.
+fn parse_og_meta(html: &str) -> (Option<String>, Option<String>) {
+    let mut title = None;
+    let mut image = None;
+    for tag in html.split('<').filter(|t| t.starts_with("meta")) {
+        let property = meta_attr(tag, "property");
+        let content = meta_attr(tag, "content");
+        match (property.as_deref(), content) {
+            (Some("og:title"), Some(v)) => title = Some(html_unescape(&v)),
+            (Some("og:image"), Some(v)) => image = Some(html_unescape(&v)),
+            _ => {}
+        }
+    }
+    (title, image)
+}
+
+fn meta_attr(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", name, quote);
+        if let Some(start) = tag.find(&needle) {
+            let rest = &tag[start + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Search query shapes from an og:title, most reliable first
+/// (measured 2026-12-11, Z14): leading 8 words, the full title
+/// minus the " - AliExpress <n>" site suffix, then leading 5
+/// words. Duplicates are removed.
+fn search_queries_from_og_title(og_title: &str) -> Vec<String> {
+    let mut title = og_title.trim();
+    if let Some(idx) = title.rfind(" - AliExpress") {
+        title = title[..idx].trim();
+    }
+    let words: Vec<&str> = title.split_whitespace().collect();
+    let mut queries: Vec<String> = Vec::new();
+    for candidate in [
+        words.iter().take(8).copied().collect::<Vec<_>>().join(" "),
+        words.join(" "),
+        words.iter().take(5).copied().collect::<Vec<_>>().join(" "),
+    ] {
+        if !candidate.is_empty() && !queries.contains(&candidate) {
+            queries.push(candidate);
+        }
+    }
+    queries
+}
+
+/// Normalize an exact-id-matched search card into a partial detail
+/// (route 4). The card carries title / price / image / store only;
+/// SKU, shipping and stock are explicitly absent, never invented.
+fn normalize_search_card_detail(
+    product_id: &str,
+    card: &Value,
+    og_image: Option<&str>,
+    source_url: &str,
+    locale: &str,
+    currency: &str,
+) -> Value {
+    let mut images: Vec<String> = Vec::new();
+    if let Some(img) = card["image"].as_str() {
+        let n = normalize_url(img, "https://www.aliexpress.com/");
+        if !n.is_empty() {
+            images.push(n);
+        }
+    }
+    if let Some(img) = og_image {
+        let n = normalize_url(img, "https://www.aliexpress.com/");
+        if !n.is_empty() && !images.contains(&n) {
+            images.push(n);
+        }
+    }
+    let price_detail = if card["price_detail"].is_null() {
+        None
+    } else {
+        Some(card["price_detail"].clone())
+    };
+    let mut warnings = vec![
+        "partial detail from the search-card route: no PDP route could price this product (not in the batch cache, Android PDP entrances closed, web route verification-gated); SKU variants, shipping and stock are not available".to_string(),
+    ];
+    if price_detail.is_none() {
+        warnings.push("missing product price".to_string());
+    }
+    json!({
+        "provider": "aliexpress",
+        "product_id": product_id,
+        "url": canonical_product_url(product_id),
+        "source_url": source_url,
+        "locale": locale,
+        "currency": currency,
+        "source": "direct_mtop_search_card",
+        "title": clean_text(card["title"].as_str().unwrap_or("")),
+        "price_detail": price_detail,
+        "store": {
+            "name": card["store"],
+            "seller_id": card["seller_id"],
+        },
+        "images": images,
+        "warnings": warnings,
+    })
+}
+
 fn normalize_pdp_result(
     product_id: &str,
     result: &Value,
@@ -2789,7 +3066,28 @@ fn normalize_pdp_result(
         });
     let price_detail = price_source
         .as_ref()
-        .and_then(|p| build_price(p, Some(currency)));
+        .and_then(|p| build_price(p, Some(currency)))
+        .or_else(|| {
+            // Measured web shape (2026-12-11, Z14): the PRICE block
+            // carries no top-level amount; the selected SKU's price
+            // is PRICE.targetSkuPriceInfo.salePriceString (and the
+            // per-SKU map PRICE.skuPriceInfoMap[<skuId>]).
+            let price_block = result.get("PRICE")?;
+            let target = price_block.get("targetSkuPriceInfo").cloned();
+            let selected = price_block
+                .get("selectedSkuId")
+                .map(|v| value_to_string(Some(v)))
+                .filter(|s| !s.is_empty())
+                .and_then(|id| {
+                    price_block
+                        .get("skuPriceInfoMap")
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                });
+            target
+                .or(selected)
+                .and_then(|p| build_price(&p, Some(currency)))
+        });
 
     // The response-declared id wins over the requested one.
     let declared_id = global_data
@@ -2841,6 +3139,12 @@ fn normalize_pdp_result(
             "ship_from": ship_biz.get("shipFrom"),
             "ship_to": ship_biz.get("shipToCode"),
             "amount": ship_biz.get("displayAmount").or(ship_biz.get("amountDisplay")),
+            // Measured web shape (2026-12-11, Z14): SHIPPING.title
+            // is the display string (e.g. free shipping) and
+            // etaMinDay/etaMaxDay the delivery window.
+            "title": shipping.get("title"),
+            "eta_min_days": shipping.get("etaMinDay"),
+            "eta_max_days": shipping.get("etaMaxDay"),
         },
         "description": {
             "pc_url": desc.get("pcDescUrl"),
@@ -2853,6 +3157,84 @@ fn normalize_pdp_result(
     }
     if !sku_combinations.is_empty() {
         out["sku_combinations"] = json!(sku_combinations);
+    }
+    // Selected SKU + stock from the web SKU / QUANTITY_PC modules
+    // (measured 2026-12-11, Z14), same output shape as the batch
+    // and sku.query routes. Per-SKU prices come from
+    // PRICE.skuPriceInfoMap when the payload carries them.
+    if let Some(sku_block) = result.get("SKU") {
+        let selected_id = {
+            let s = value_to_string(sku_block.get("selectedSkuIdStr"));
+            if s.is_empty() {
+                value_to_string(sku_block.get("selectedSkuId"))
+            } else {
+                s
+            }
+        };
+        let paths = sku_block
+            .get("skuPaths")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let price_map = result
+            .get("PRICE")
+            .and_then(|p| p.get("skuPriceInfoMap"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let path_price = |sku_id: &str| -> Value {
+            price_map
+                .get(sku_id)
+                .and_then(|p| build_price(p, Some(currency)))
+                .unwrap_or(Value::Null)
+        };
+        if out.get("sku_combinations").is_none() && !paths.is_empty() {
+            let combos: Vec<Value> = paths
+                .iter()
+                .map(|path| {
+                    let sku_id = {
+                        let s = value_to_string(path.get("skuIdStr"));
+                        if s.is_empty() {
+                            value_to_string(path.get("skuId"))
+                        } else {
+                            s
+                        }
+                    };
+                    json!({
+                        "sku_id": sku_id,
+                        "sku_attr": path.get("skuAttr"),
+                        "stock": to_int(path.get("skuStock")),
+                        "salable": to_bool(path.get("salable"), None),
+                        "price_detail": path_price(&sku_id),
+                    })
+                })
+                .collect();
+            out["sku_combinations"] = json!(combos);
+        }
+        if !selected_id.is_empty() {
+            let selected_path = paths.iter().find(|path| {
+                value_to_string(path.get("skuIdStr")) == selected_id
+                    || value_to_string(path.get("skuId")) == selected_id
+            });
+            let stock_qty = selected_path
+                .and_then(|p| to_int(p.get("skuStock")))
+                .or_else(|| {
+                    result
+                        .get("QUANTITY_PC")
+                        .and_then(|q| to_int(q.get("totalAvailableInventory")))
+                });
+            let salable = to_bool(sku_block.get("selectedSkuSaleable"), None);
+            out["selected_sku"] = json!({
+                "sku_id": selected_id,
+                "sku_attr": sku_block.get("selectedSkuAttr"),
+                "price_detail": price_detail.clone().unwrap_or(Value::Null),
+                "stock": stock_qty,
+                "salable": salable,
+            });
+            if let Some(q) = stock_qty {
+                out["stock"] =
+                    json!({"quantity": q, "available": q > 0 && salable.unwrap_or(true)});
+            }
+        }
     }
     out
 }
@@ -5656,6 +6038,163 @@ mod tests {
         .is_none());
     }
 
+    #[test]
+    fn test_z14_unauthorized_entrance_classification_and_route_error() {
+        // Measured 2026-12-11 (Z14, Issue #7): pdp.main.query and
+        // pdp.sku.query answer FAIL_SYS_UNAUTHORIZED_ENTRANCE; the
+        // category and the route error must say so verbatim instead
+        // of the old opaque protocol[failure].
+        let response = json!({
+            "ret": ["FAIL_SYS_UNAUTHORIZED_ENTRANCE::API访问入口未授权"],
+            "data": {}
+        });
+        let (category, ret, _trace) = classify_mtop(&response);
+        assert_eq!(category, "unauthorized_entrance");
+        assert_eq!(ret.len(), 1);
+        let call = MtopCall {
+            response,
+            http_status: 200,
+            category,
+            ret,
+            trace_id: None,
+            attempts: 1,
+            retry_after: None,
+        };
+        let err = route_protocol_error("direct_mtop_android_pdp_sku_query", &call);
+        assert!(
+            err.contains("protocol[unauthorized_entrance]"),
+            "err: {}",
+            err
+        );
+        assert!(
+            err.contains("FAIL_SYS_UNAUTHORIZED_ENTRANCE"),
+            "err: {}",
+            err
+        );
+        assert!(err.contains("http_status=200"), "err: {}", err);
+        assert!(err.contains("attempts=1"), "err: {}", err);
+    }
+
+    #[test]
+    fn test_z14_og_meta_and_search_query() {
+        let html = r#"<html><head>
+            <meta property="og:url" content="//www.aliexpress.com/item/1005004769619377.html" />
+            <meta content="Angitu Graphic Card PH2.0 4Pin Fan Splitter Adapter Cables Mini 4Pin GPU Fan Extension Cables 15cm 30cm - AliExpress 7" property="og:title" />
+            <meta property="og:image" content="https://ae-pic-a1.aliexpress-media.com/kf/S97c.jpg"/>
+            </head></html>"#;
+        let (title, image) = parse_og_meta(html);
+        let title = title.expect("og:title");
+        assert!(title.starts_with("Angitu Graphic Card"));
+        assert_eq!(
+            image.as_deref(),
+            Some("https://ae-pic-a1.aliexpress-media.com/kf/S97c.jpg")
+        );
+        let queries = search_queries_from_og_title(&title);
+        assert!(!queries.is_empty());
+        assert!(
+            queries.iter().all(|q| !q.contains("AliExpress")),
+            "queries: {:?}",
+            queries
+        );
+        assert!(queries[0].starts_with("Angitu Graphic Card PH2.0"));
+        // Challenge stub: no og tags at all.
+        let (title, image) = parse_og_meta("<html><body>x5sec</body></html>");
+        assert!(title.is_none() && image.is_none());
+    }
+
+    #[test]
+    fn test_z14_search_card_detail_normalize() {
+        let card = json!({
+            "product_id": "1005004769619377",
+            "title": "Angitu グラフィックカード PH2.0 4Pin ファンスプリッタ",
+            "price_detail": {"amount": "591", "currency": "JPY", "formatted": "￥ 591"},
+            "image": "https://ae-pic-a1.aliexpress-media.com/kf/S97c.jpg_350x350xz.jpg",
+            "store": "",
+            "source": "direct_mtop_search"
+        });
+        let out = normalize_search_card_detail(
+            "1005004769619377",
+            &card,
+            Some("https://ae-pic-a1.aliexpress-media.com/kf/S97c.jpg"),
+            "https://ja.aliexpress.com/item/1005004769619377.html",
+            "ja_JP",
+            "JPY",
+        );
+        assert_eq!(out["source"], "direct_mtop_search_card");
+        assert_eq!(out["price_detail"]["amount"], "591");
+        assert_eq!(out["images"].as_array().unwrap().len(), 2);
+        assert!(out["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("partial detail"));
+        assert!(detail_accepted(&out, "1005004769619377"), "out: {}", out);
+    }
+
+    #[test]
+    fn test_z14_web_pdp_normalize_measured_modules() {
+        // Trimmed from the measured 2026-12-11 web pc.query payload
+        // for product 1005001579112907 (ja_JP/JPY): PRICE carries
+        // the amount only under targetSkuPriceInfo, SKU carries
+        // selectedSkuIdStr/skuPaths, SHIPPING the eta window.
+        let result = json!({
+            "PRODUCT_TITLE": {"text": "Angitu-ミニ4ピングラフィックスカードファン"},
+            "GLOBAL_DATA": {"globalData": {"subject": "Angitu", "sellerId": 220833115}},
+            "HEADER_IMAGE_PC": {"imagePathList": ["https://ae-pic-a1.aliexpress-media.com/kf/H251.jpg"]},
+            "PC_RATING": {"rating": "5.0", "totalValidNum": 3, "otherText": "57 点販売"},
+            "PRICE": {
+                "productId": 1005001579112907i64,
+                "selectedSkuId": 12000016667995636i64,
+                "targetSkuPriceInfo": {"salePriceLocal": "792円|792|", "salePriceString": "792円"},
+                "skuPriceInfoMap": {"12000016667995636": {"salePriceLocal": "792円|792|", "salePriceString": "792円"}}
+            },
+            "SKU": {
+                "selectedSkuAttr": "200000555:200007650#30cm;14:193",
+                "selectedSkuId": 12000016667995636i64,
+                "selectedSkuIdStr": "12000016667995636",
+                "selectedSkuSaleable": true,
+                "skuPaths": [{"path": "14:193;200000555:200007650", "salable": true,
+                              "skuAttr": "200000555:200007650#30cm;14:193",
+                              "skuId": 12000016667995636i64, "skuIdStr": "12000016667995636",
+                              "skuStock": 5}],
+                "skuProperties": [
+                    {"skuPropertyId": 200000555, "skuPropertyName": "ケーブル長", "hasSkuImage": false,
+                     "skuPropertyValues": [{"propertyValueDefinitionName": "30cm", "propertyValueDisplayName": "30cm", "propertyValueIdLong": 200007650, "propertyValueName": "0.2M"}]}
+                ]
+            },
+            "QUANTITY_PC": {"totalAvailableInventory": 5},
+            "SHIPPING": {"title": "送料無料", "etaMinDay": 4, "etaMaxDay": 7,
+                         "deliveryLayoutInfo": [{"bizData": {"shipFrom": "China", "shipToCode": "JP"}}]},
+            "SHOP_CARD_PC": {"storeName": "Shenzhen Rong Shi Tai Electronic Co., Ltd"}
+        });
+        let out = normalize_pdp_result(
+            "1005001579112907",
+            &result,
+            "https://ja.aliexpress.com/item/1005001579112907.html",
+            "ja_JP",
+            "JPY",
+        );
+        assert_eq!(out["price_detail"]["amount"], "792", "out: {}", out);
+        assert_eq!(out["price_detail"]["currency"], "JPY");
+        assert_eq!(out["selected_sku"]["sku_id"], "12000016667995636");
+        assert_eq!(out["selected_sku"]["stock"], 5);
+        assert_eq!(out["stock"]["quantity"], 5);
+        assert_eq!(out["shipping"]["eta_min_days"], 4);
+        assert_eq!(out["shipping"]["eta_max_days"], 7);
+        let combos = out["sku_combinations"].as_array().expect("combinations");
+        assert_eq!(combos[0]["sku_id"], "12000016667995636");
+        assert_eq!(combos[0]["price_detail"]["amount"], "792");
+        assert!(
+            !out["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str() == Some("missing product price")),
+            "out: {}",
+            out
+        );
+        assert!(detail_accepted(&out, "1005001579112907"), "out: {}", out);
+    }
+
     // ---- S1-6: PDP route request builders (offline) ----
 
     #[test]
@@ -5791,7 +6330,9 @@ mod tests {
         // the web route's RGV587 because the batch route never
         // matched its entry. With ja_JP/JPY/JP defaults the first
         // three ids resolve through the cached en_US/USD batch
-        // rendition and the fourth through sku.query.
+        // rendition; the fourth is uncached and its sku.query
+        // entrance closed by 2026-12-11 (Z14), so it resolves via
+        // the web route or the search-card completion.
         let client = AliExpressClient::new();
         for pid in [
             "1005009881152537",
@@ -5806,6 +6347,46 @@ mod tests {
                 pid, detail
             );
             assert_eq!(detail["product_id"].as_str().unwrap(), pid);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live network test (Z14 Issue #7: uncached products, ja_JP defaults)"]
+    async fn test_live_get_product_uncached_ids_ja() {
+        // The 2026-12-11 field report (Issue #7): these products
+        // are not in the batchQueryCache, the Android main/sku H5
+        // entrances answer FAIL_SYS_UNAUTHORIZED_ENTRANCE, and the
+        // web route is RGV587-gated. get_product must still return
+        // a priced detail (web route when it answers, otherwise
+        // the search-card completion), and any failure must carry
+        // the actual ret codes in route_errors — never the old
+        // opaque protocol[failure].
+        let client = AliExpressClient::new();
+        for pid in ["1005004769619377", "1005001579112907", "1005010684774401"] {
+            let detail = client.get_product(pid, "ja_JP", "JPY", "JP").await;
+            assert_eq!(
+                detail["ok"], true,
+                "get_product FAILED for {}: {}",
+                pid, detail
+            );
+            assert_eq!(detail["product_id"].as_str().unwrap(), pid);
+            assert!(
+                !detail["price_detail"].is_null(),
+                "get_product returned no price for {}: {}",
+                pid,
+                detail
+            );
+            if let Some(errors) = detail["route_errors"].as_array() {
+                for e in errors {
+                    let e = e.as_str().unwrap_or("");
+                    assert!(
+                        !e.ends_with("protocol[failure]"),
+                        "opaque route error for {}: {}",
+                        pid,
+                        e
+                    );
+                }
+            }
         }
     }
 
@@ -6049,11 +6630,25 @@ mod tests {
                 &SkuSelectionOptions::default(),
             )
             .await;
-        assert_eq!(
-            result["ok"], true,
-            "sku.query FAILED for {} sku {} (anonymous unverified): {}",
-            pid, sku, result
-        );
+        // Z14 (2026-12-11): the H5 entrance for this API answers
+        // FAIL_SYS_UNAUTHORIZED_ENTRANCE (sku.query still answered
+        // 2026-12-08). Accept success or exactly that closure.
+        if result["ok"] != true {
+            assert_eq!(
+                result["category"], "unauthorized_entrance",
+                "sku.query FAILED for {} sku {}: {}",
+                pid, sku, result
+            );
+            assert!(
+                result["ret"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|r| r
+                        .as_str()
+                        .is_some_and(|r| r.contains("FAIL_SYS_UNAUTHORIZED_ENTRANCE")))),
+                "sku.query failure without FAIL_SYS_UNAUTHORIZED_ENTRANCE: {}",
+                result
+            );
+        }
     }
 
     #[tokio::test]
@@ -6073,11 +6668,25 @@ mod tests {
                 &SkuSelectionOptions::default(),
             )
             .await;
-        assert_eq!(
-            result["ok"], true,
-            "sku.adjust FAILED for {} sku {} (anonymous unverified): {}",
-            pid, sku, result
-        );
+        // Z14 (2026-12-11): the H5 entrance for this API answers
+        // FAIL_SYS_UNAUTHORIZED_ENTRANCE (sku.query still answered
+        // 2026-12-08). Accept success or exactly that closure.
+        if result["ok"] != true {
+            assert_eq!(
+                result["category"], "unauthorized_entrance",
+                "sku.adjust FAILED for {} sku {}: {}",
+                pid, sku, result
+            );
+            assert!(
+                result["ret"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|r| r
+                        .as_str()
+                        .is_some_and(|r| r.contains("FAIL_SYS_UNAUTHORIZED_ENTRANCE")))),
+                "sku.adjust failure without FAIL_SYS_UNAUTHORIZED_ENTRANCE: {}",
+                result
+            );
+        }
     }
 
     #[tokio::test]
@@ -6097,11 +6706,25 @@ mod tests {
                 &SkuSelectionOptions::default(),
             )
             .await;
-        assert_eq!(
-            result["ok"], true,
-            "pdp main.adjust FAILED for {} sku {} (anonymous unverified): {}",
-            pid, sku, result
-        );
+        // Z14 (2026-12-11): the H5 entrance for this API answers
+        // FAIL_SYS_UNAUTHORIZED_ENTRANCE (sku.query still answered
+        // 2026-12-08). Accept success or exactly that closure.
+        if result["ok"] != true {
+            assert_eq!(
+                result["category"], "unauthorized_entrance",
+                "pdp main.adjust FAILED for {} sku {}: {}",
+                pid, sku, result
+            );
+            assert!(
+                result["ret"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|r| r
+                        .as_str()
+                        .is_some_and(|r| r.contains("FAIL_SYS_UNAUTHORIZED_ENTRANCE")))),
+                "pdp main.adjust failure without FAIL_SYS_UNAUTHORIZED_ENTRANCE: {}",
+                result
+            );
+        }
     }
 
     async fn live_store_target(client: &AliExpressClient) -> Option<(String, String)> {

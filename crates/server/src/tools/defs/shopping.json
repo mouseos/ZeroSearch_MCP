@@ -56,7 +56,7 @@
   },
   {
     "name": "aliexpress_get_product",
-    "description": "Fetch normalized AliExpress product details by product id or product URL.",
+    "description": "Fetch normalized AliExpress product details by product id or product URL. Routes: PDP batch cache (en_US/USD rendition, with shipping and selected SKU), web PDP, Android PDP main/sku (H5 entrances currently closed: FAIL_SYS_UNAUTHORIZED_ENTRANCE), then a search-card completion (title/price/image only, marked partial in warnings). Products absent from the PDP cache may therefore return only partial detail without SKU variants, shipping or stock; route_errors lists each route's actual ret codes.",
     "inputSchema": {
       "type": "object",
       "properties": {
